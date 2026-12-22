@@ -1,0 +1,98 @@
+% 由 pdf2overleaf 從《sample.pdf》轉換（2026-12-09）。
+% 編譯器：XeLaTeX。以「% ===== pdf2overleaf」開頭的註解是分批標記，自動修錯會用到，請保留。
+\documentclass[12pt,a4paper]{article}
+\input{preamble}
+
+\begin{document}
+
+% ===== pdf2overleaf: chunk 1 (p.1) =====
+\title{第三章\quad 三角函數與餘弦定理}
+\author{陳老師\quad 編}
+\date{}
+\maketitle
+
+\section{廣義角與弧度}
+
+\textbf{定義 1} (弧度). 在半徑為 $r$ 的圓上，若一圓心角所對的弧長為 $s$，則此角的\textbf{弧度}定義為$\theta=\frac{s}{r}$。 因此 $180^{\circ}=\pi$ 弧度，且
+\[
+1^{\circ}=\frac{\pi}{180}\ \text{弧度},\qquad1\ \text{弧度}=\left(\frac{180}{\pi}\right)^{\circ}\approx57.3^{\circ}.
+\]
+
+扇形的弧長與面積公式為
+\[
+s=r\theta,
+\]
+
+\[
+A=\frac{1}{2}r^{2}\theta=\frac{1}{2}rs.
+\]
+
+\textbf{例題 1.} 已知扇形的半徑為 6，圓心角為 $\frac{2\pi}{3}$，求其弧長與面積。
+
+解 $s=6\cdot\frac{2\pi}{3}=4\pi$，$A=\frac{1}{2}\cdot6^{2}\cdot\frac{2\pi}{3}=12\pi$。
+
+% TODO(pdf2overleaf)：表格先用原稿的裁圖。下面是模型辨識的 LaTeX 草稿（可能有錯），校對後可取消註解並刪掉裁圖那一行：
+% \begin{tabular}{|c|c|c|c|c|c|}
+% \hline
+% $\theta$ & 0 & $\frac{\pi}{6}$ & $\pi$ 4 & $\frac{\pi}{3}$ & $\frac{\pi}{2}$ \\ \hline
+% $\sin\theta$ & 0 & 1 -2 & $\sqrt{2}$2 & $\frac{\sqrt{3}}{2}$ & 1 \\ \hline
+% $\cos\theta$ & 1 & $\frac{\sqrt{3}}{2}$ & $\surd$22 & 12 & 0 \\ \hline
+% \end{tabular}
+\begin{center}\includegraphics[width=0.35\linewidth]{figures/tab-p01-1}\end{center}
+
+\section{餘弦定理}
+
+\textbf{定理 1} (餘弦定理). 在 $\triangle ABC$ 中，設 $a,b,c$ 分別為 $\angle A,\angle B,\angle C$ 的對邊長，則
+\begin{equation*}
+c^{2}=a^{2}+b^{2}-2ab\cos C.\tag{1}
+\end{equation*}
+
+\begin{center}\includegraphics[width=0.4\linewidth]{figures/fig-p01-1}\end{center}
+
+證明. 作 $\overline{CH}\perp\overline{AB}$ 於 $H$，則 $\overline{CH}=b\sin A$，$\overline{AH}=b\cos A$，故
+\[
+\begin{aligned}{{a}^{2}}&{}=\overline{CH}^{2}+\overline{BH}^{2}=(b\sin A)^{2}+(c-b\cos A)^{2}\\
+{}&{}=b^{2}(\sin^{2}A+\cos^{2}A)+c^{2}-2bc\cos A=b^{2}+c^{2}-2bc\cos A.\\
+\end{aligned}
+\]
+
+同理可得其餘兩式。
+
+% ===== pdf2overleaf: chunk 2 (p.2) =====
+\textbf{例題 2.} 在 $\triangle ABC$ 中， $a=7$、$b=5$、$c=8$，求 $\angle A$ 與 $\triangle ABC$ 的面積。
+
+解\quad 由餘弦定理，
+\[
+\cos A=\frac{b^{2}+c^{2}-a^{2}}{2bc}=\frac{25+64-49}{2\cdot5\cdot8}=\frac{1}{2}\implies A=\frac{\pi}{3},
+\]
+
+面積為 $\frac{1}{2}bc\sin A=\frac{1}{2}\cdot5\cdot8\cdot\frac{\sqrt{3}}{2}=10\sqrt{3}$。
+
+\section{單位圓與和角公式}
+
+下圖為單位圓，紅色線段為半徑：
+
+\begin{center}\includegraphics[width=0.45\linewidth]{figures/fig-p02-1}\end{center}
+
+對任意實數 $\alpha,\beta$，有
+\[
+\sin(\alpha\pm\beta)=\sin\alpha\cos\beta\pm\cos\alpha\sin\beta,\qquad\cos(\alpha\pm\beta)=\cos\alpha\cos\beta\mp\sin\alpha\sin\beta.
+\]
+
+另外，函數
+\[
+f(x)=\left\{\begin{aligned}&x^{2}\sin\frac{1}{x},&x\neq0\\
+&0,&x=0\end{aligned}\right.\qquad \text{滿足}\qquad\lim_{x\to0}f(x)=0,\quad\sum_{k=1}^{n}k^{2}=\frac{n(n+1)(2n+1)}{6}.
+\]
+
+\subsection*{隨堂練習}
+
+\begin{enumerate}[label=(\arabic*)]
+  \item 將 $210^{\circ}$ 化為弧度：\underline{\hspace{3.0cm}}。
+  \item 求 $\sin75^{\circ}$ 的值。
+  \item 設 $\vec{u}=(1,2)$、$\vec{v}=(3,-1)$，求 $\vec{u}\cdot\vec{v}$ 與兩向量夾角 $\theta$ 的餘弦值。
+  \item 選擇題：下列何者等於 $\int_{0}^{\pi}\sin xdx$？ (A) 0 (B) 1 (C) 2 (D) $\pi$
+\end{enumerate}
+
+% ===== pdf2overleaf: end =====
+\end{document}

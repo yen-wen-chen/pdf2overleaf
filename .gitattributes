@@ -1,0 +1,9 @@
+* text=auto
+*.cmd text eol=crlf
+*.sh text eol=lf
+*.py text eol=lf
+*.tex text eol=lf
+*.md text eol=lf
+pdf2overleaf text eol=lf
+*.pdf binary
+*.zip binary

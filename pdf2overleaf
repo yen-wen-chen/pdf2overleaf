@@ -1,0 +1,1186 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["pymupdf>=1.24", "psutil>=5.9"]
+# ///
+# SPDX-License-Identifier: AGPL-3.0-only
+"""pdf2overleaf — 把數學教材 PDF 轉成 LaTeX 專案，編譯檢查後打包並送上 Overleaf。
+
+流程：prepare（讀取 PDF）→ convert（本機離線模型辨識並轉成 LaTeX）→ build（本機編譯檢查）
+      → pack（打包 zip）→ upload（送上 Overleaf）
+
+轉寫引擎預設是 MinerU：開源模型在本機離線執行，不經過任何雲端服務。
+（--engine claude 是選用的替代引擎，會把頁面影像交給 Claude 轉寫；預設不會用到。）
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import concurrent.futures as cf
+import datetime as dt
+import hashlib
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import zipfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+WORK = ".pdf2overleaf"
+BEGIN, END = "%%% BEGIN LATEX", "%%% END LATEX"
+REQUIRE_RE = re.compile(r"^\s*%%% REQUIRE:\s*(.+?)\s*$", re.M)
+REQUIRE_OK = ("\\usepackage", "\\usetikzlibrary", "\\DeclareMathOperator", "\\newcommand",
+              "\\providecommand", "\\newtheorem")
+CHUNK_RE = re.compile(r"^% ===== pdf2overleaf: chunk (\d+) \(p\.[^)]*\) =====[ \t]*\n", re.M)
+END_MARK = "% ===== pdf2overleaf: end ====="
+EX_BEGIN = "% >>> pdf2overleaf:"
+EX_END = "% <<< pdf2overleaf"
+OVERLEAF_DOCS = "https://www.overleaf.com/docs"
+MAX_IMG_EDGE = 1568  # Claude 視覺輸入的長邊上限，再大也會被縮小
+TODO_TAG = "TODO(pdf2overleaf)"
+# 有些字型會讓文字層吐出直排用的標點變體，換回一般標點
+PUNCT_FIX = str.maketrans("︐︑︒︓︔︕︖", "，、。：；！？")
+
+
+# ───────────────────────────── 基本工具 ─────────────────────────────
+
+# 輸出被導向檔案或管線時，Windows 會改用系統字碼頁（例如 cp950），遇到 ✓ 這類符號會出錯；
+# 改成遇到編不出來的字就用 ? 代替，不要讓整個程式中斷。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
+
+def info(msg: str = "") -> None:
+    print(msg, flush=True)
+
+
+def die(msg: str, code: int = 1) -> "None":
+    print(f"✗ {msg}", file=sys.stderr, flush=True)
+    sys.exit(code)
+
+
+def engine_mod():
+    import mineru_engine
+    return mineru_engine
+
+
+def core():
+    return sys.modules[__name__]
+
+
+def sha(data: bytes | str) -> str:
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
+def slug(name: str) -> str:
+    s = re.sub(r"[\s/\\:]+", "-", name.strip())
+    s = re.sub(r"[^\w\-.]+", "", s)
+    return s.strip("-.") or "document"
+
+
+def parse_pages(spec: str | None, n: int) -> list[int]:
+    if not spec:
+        return list(range(1, n + 1))
+    out: set[int] = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d*)\s*-\s*(\d*)", part)
+        if m:
+            a = int(m.group(1) or 1)
+            b = int(m.group(2) or n)
+        elif part.isdigit():
+            a = b = int(part)
+        else:
+            die(f"看不懂的頁碼範圍：{part!r}（範例：1-5,8,10-）")
+        out.update(range(max(a, 1), min(b, n) + 1))
+    if not out:
+        die("頁碼範圍沒有選到任何一頁。")
+    return sorted(out)
+
+
+class Project:
+    def __init__(self, root: str | Path):
+        self.root = Path(root).expanduser().resolve()
+        self.work = self.root / WORK
+        self._m: dict | None = None
+
+    @property
+    def manifest_path(self) -> Path:
+        return self.work / "manifest.json"
+
+    @property
+    def m(self) -> dict:
+        if self._m is None:
+            if not self.manifest_path.is_file():
+                die(f"{self.root} 不是 pdf2overleaf 專案（找不到 {WORK}/manifest.json）。"
+                    f"請先執行：pdf2overleaf prepare 檔案.pdf")
+            self._m = json.loads(self.manifest_path.read_text("utf-8"))
+        return self._m
+
+    def save(self) -> None:
+        self.work.mkdir(parents=True, exist_ok=True)
+        self.manifest_path.write_text(json.dumps(self._m, ensure_ascii=False, indent=2), "utf-8")
+
+    def chunk_file(self, n: int) -> Path:
+        return self.work / "chunks" / f"c{n:03d}.tex"
+
+    def chunk(self, n: int) -> dict:
+        for ch in self.m["chunks"]:
+            if ch["n"] == n:
+                return ch
+        die(f"沒有第 {n} 批（共 {len(self.m['chunks'])} 批）。")
+
+    def page(self, no: int) -> dict | None:
+        return next((p for p in self.m["pages"] if p["no"] == no), None)
+
+
+# ───────────────────────────── prepare ─────────────────────────────
+
+def _merge_rects(rects, gap: float):
+    import pymupdf as fitz
+    rects = [fitz.Rect(r) for r in rects]
+    changed = True
+    while changed:
+        changed = False
+        out: list = []
+        for r in rects:
+            grown = fitz.Rect(r.x0 - gap, r.y0 - gap, r.x1 + gap, r.y1 + gap)
+            for i, o in enumerate(out):
+                if grown.intersects(o):
+                    out[i] = o | r
+                    changed = True
+                    break
+            else:
+                out.append(r)
+        rects = out
+    return rects
+
+
+def find_figures(page) -> list[tuple]:
+    """回傳 [(rect, hint)]：頁面上可能是圖的區域（點陣圖＋成群的向量圖形）。"""
+    import pymupdf as fitz
+    pr = page.rect
+    area = pr.width * pr.height
+    cands = []
+    for im in page.get_image_info():
+        r = fitz.Rect(im["bbox"]) & pr
+        if r.is_empty or r.width < 24 or r.height < 24:
+            continue
+        if r.get_area() > 0.8 * area:  # 整頁掃描圖或底圖
+            continue
+        cands.append(r)
+    try:
+        drawings = page.get_drawings()
+        clusters = page.cluster_drawings(drawings=drawings, x_tolerance=4, y_tolerance=4)
+    except Exception:
+        drawings, clusters = [], []
+    for r in clusters:
+        r = fitz.Rect(r) & pr
+        if r.is_empty or r.width < 36 or r.height < 36:  # 分數線、底線、根號橫線等
+            continue
+        if r.get_area() > 0.8 * area:  # 頁框
+            continue
+        cands.append(r)
+    figs = _merge_rects(cands, gap=10)
+
+    # 把緊鄰圖形的獨立短文字（頂點名稱、座標軸標記）一起框進來。
+    # 只看「字很少的文字區塊」裡的短行：內文段落與一般算式的區塊字數多，不會被吸進來。
+    labels = []
+    for b in page.get_text("dict").get("blocks", []):
+        if b.get("type") != 0:
+            continue
+        n_chars = sum(len(sp["text"].replace(" ", "")) for ln in b.get("lines", []) for sp in ln.get("spans", []))
+        if n_chars > 12:
+            continue
+        for ln in b.get("lines", []):
+            lb = fitz.Rect(ln["bbox"])
+            if lb.width <= 0.2 * pr.width and lb.height <= 28:
+                labels.append(lb)
+    for i, r0 in enumerate(figs):
+        r = fitz.Rect(r0)
+        limit = fitz.Rect(r0.x0 - 40, r0.y0 - 40, r0.x1 + 40, r0.y1 + 40)  # 最多往外長 40pt
+        for _ in range(2):
+            grown = fitz.Rect(r.x0 - 6, r.y0 - 6, r.x1 + 6, r.y1 + 6)
+            for lb in labels:
+                if grown.intersects(lb) and limit.contains(lb):
+                    r = r | lb
+        figs[i] = r
+    figs = _merge_rects(figs, gap=2)
+
+    out = []
+    for r in sorted(figs, key=lambda r: (round(r.y0 / 20), r.x0)):
+        # 只由水平/垂直線構成、裡面又有很多字 → 多半是表格或文字框
+        axis_only = True
+        n_items = 0
+        for d in drawings:
+            dr = fitz.Rect(d["rect"])  # 直線的外框面積是 0，要先撐開才能判斷相交
+            if not fitz.Rect(dr.x0 - 0.5, dr.y0 - 0.5, dr.x1 + 0.5, dr.y1 + 0.5).intersects(r):
+                continue
+            for it in d.get("items", []):
+                n_items += 1
+                if it[0] == "re":
+                    continue
+                if it[0] == "l" and (abs(it[1].x - it[2].x) < 0.5 or abs(it[1].y - it[2].y) < 0.5):
+                    continue
+                axis_only = False
+        has_image = any(fitz.Rect(im["bbox"]).intersects(r) for im in page.get_image_info())
+        n_chars = len(re.sub(r"\s", "", page.get_text("text", clip=r)))
+        hint = ""
+        if not has_image and n_items and axis_only and n_chars >= 12:
+            hint = "看起來像表格或文字框"
+        r = fitz.Rect(int(r.x0 - 3), int(r.y0 - 3), int(r.x1 + 4), int(r.y1 + 4)) & pr  # 留邊並對齊整數點
+        out.append((r, hint))
+    return out[:10]
+
+
+def _crop_pdf_slim(doc, pno: int, rect, dest: Path) -> bool:
+    """裁切並刪掉框外的內容與用不到的字型，讓圖檔變小；結果和原圖不一致就放棄。"""
+    import pymupdf as fitz
+    tmp = fitz.open()
+    try:
+        tmp.insert_pdf(doc, from_page=pno, to_page=pno)
+        pg = tmp[0]
+        pr = pg.rect
+        keep = fitz.Rect(rect.x0 - 12, rect.y0 - 12, rect.x1 + 12, rect.y1 + 12)  # 邊緣留一點餘裕
+        for o in (fitz.Rect(pr.x0, pr.y0, pr.x1, keep.y0), fitz.Rect(pr.x0, keep.y1, pr.x1, pr.y1),
+                  fitz.Rect(pr.x0, keep.y0, keep.x0, keep.y1), fitz.Rect(keep.x1, keep.y0, pr.x1, keep.y1)):
+            if not o.is_empty:
+                pg.add_redact_annot(o)
+        pg.apply_redactions(images=2, graphics=1, text=0)  # 圖：塗白框外像素；線條：完全在框外才刪
+        pg.set_cropbox(rect)
+        # 先清理內容串流並重新載入，子集化才會丟掉框外文字用到的字形
+        slim = fitz.open("pdf", tmp.tobytes(garbage=4, clean=True))
+        slim.subset_fonts()
+        slim.save(dest, garbage=4, deflate=True)
+        slim.close()
+        check = fitz.open(dest)
+        a = check[0].get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
+        b = doc[pno].get_pixmap(matrix=fitz.Matrix(2, 2), clip=rect, alpha=False)
+        check.close()
+        if (a.width, a.height) != (b.width, b.height):
+            return False
+        diff = sum(1 for x, y in zip(a.samples[::3], b.samples[::3]) if abs(x - y) > 48)
+        return diff <= 0.002 * a.width * a.height
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        tmp.close()
+
+
+def save_crop(doc, pno: int, rect, dest: Path) -> Path:
+    """把頁面的一塊區域存成圖檔：優先保留向量（PDF），太大才改存 PNG。"""
+    import pymupdf as fitz
+    pdf_path = dest.with_suffix(".pdf")
+    if not _crop_pdf_slim(doc, pno, rect, pdf_path):
+        out = fitz.open()
+        np_ = out.new_page(width=rect.width, height=rect.height)
+        np_.show_pdf_page(np_.rect, doc, pno, clip=rect)
+        out.save(pdf_path, garbage=4, deflate=True)
+        out.close()
+    if pdf_path.stat().st_size > 1_500_000:
+        pdf_path.unlink()
+        pix = doc[pno].get_pixmap(matrix=fitz.Matrix(300 / 72, 300 / 72), clip=rect, alpha=False)
+        png_path = dest.with_suffix(".png")
+        pix.save(png_path)
+        return png_path
+    return pdf_path
+
+
+def cmd_prepare(args) -> Project:
+    import pymupdf as fitz
+    pdf = Path(args.pdf).expanduser().resolve()
+    if not pdf.is_file():
+        die(f"找不到檔案：{pdf}")
+    root = Path(args.out).expanduser().resolve() if args.out else Path.cwd() / f"{slug(pdf.stem)}-overleaf"
+    p = Project(root)
+    src_hash = sha(pdf.read_bytes())
+    engine = args.engine
+    if engine == "mineru":
+        args.chunk = 1  # MinerU 一次處理整份文件，內部以「一頁一批」記錄
+    opts = {"pages": args.pages or "", "chunk": args.chunk, "detail": args.detail, "lang": args.lang or "",
+            "engine": engine, "tier": args.tier, "tables": args.tables}
+
+    if p.manifest_path.is_file() and not args.force:
+        old = p.m
+        if old.get("source_sha") == src_hash and old.get("options") == opts:
+            info(f"• 已經準備過，沿用現有資料：{root}（要重做請加 --force）")
+            return p
+        die(f"{root} 已經有另一份準備資料（來源 PDF 或選項不同）。\n"
+            f"  要覆蓋請加 --force（會清掉已轉寫的內容），或用 -o 指定別的輸出資料夾。")
+
+    doc = fitz.open(pdf)
+    if doc.needs_pass:
+        die("這份 PDF 有密碼保護，請先解除密碼。")
+    adoc = fitz.open(pdf)  # 另開一份用來畫標註，不影響裁圖用的原稿
+    pages = parse_pages(args.pages, doc.page_count)
+
+    for sub in ("pages", "text", "chunks"):
+        shutil.rmtree(p.work / sub, ignore_errors=True)
+        (p.work / sub).mkdir(parents=True, exist_ok=True)
+    figdir = root / "figures"
+    figdir.mkdir(parents=True, exist_ok=True)
+    for old_fig in figdir.glob("fig-p*-*.*"):
+        old_fig.unlink()
+
+    info(f"• 準備 {pdf.name}：{len(pages)} 頁 → {root}")
+    page_entries, alltext, n_figs = [], [], 0
+    for no in pages:
+        page, apage = doc[no - 1], adoc[no - 1]
+        if page.rotation:
+            page.remove_rotation()
+            apage.remove_rotation()
+        text = page.get_text("text", sort=True).strip().translate(PUNCT_FIX)
+        alltext.append(text)
+        (p.work / "text" / f"p{no:03d}.txt").write_text(text + "\n", "utf-8")
+
+        pr = page.rect
+        text_w = max(pr.width - 2 * 64, 1)
+        figs = []
+        if engine == "mineru":  # 圖片位置由 MinerU 的版面分析決定，這裡不用先裁圖、也不用輸出頁面影像
+            page_entries.append({"no": no, "images": [], "text": f"text/p{no:03d}.txt",
+                                 "chars": len(re.sub(r"\s", "", text)), "figures": []})
+            continue
+        for k, (rect, hint) in enumerate(find_figures(page), 1):
+            fid = f"fig-p{no:02d}-{k}"
+            fpath = save_crop(doc, no - 1, rect, figdir / fid)
+            width = min(1.0, max(0.15, round(rect.width / text_w / 0.05) * 0.05))
+            figs.append({"id": fid, "file": f"figures/{fpath.name}", "width": round(width, 2), "hint": hint})
+            # 在給 Claude 看的影像上標出這張圖
+            if not apage.is_wrapped:
+                apage.wrap_contents()
+            apage.draw_rect(rect, color=(1, 0, 0), width=0.8, dashes="[3 2] 0")
+            ly = rect.y0 - 2 if rect.y0 > 12 else rect.y0 + 9
+            apage.insert_text((rect.x0 + 1, ly), fid, fontsize=7, color=(1, 0, 0))
+        n_figs += len(figs)
+
+        images = []
+        if args.detail == "high":  # 上下兩半各一張，小字與上下標比較清楚
+            h = pr.height
+            clips = [("a", fitz.Rect(pr.x0, pr.y0, pr.x1, pr.y0 + 0.55 * h)),
+                     ("b", fitz.Rect(pr.x0, pr.y0 + 0.45 * h, pr.x1, pr.y1))]
+        else:
+            clips = [("", pr)]
+        for suffix, clip in clips:
+            z = min(220 / 72, MAX_IMG_EDGE / max(clip.width, clip.height))
+            pix = apage.get_pixmap(matrix=fitz.Matrix(z, z), clip=clip, alpha=False)
+            name = f"pages/p{no:03d}{suffix}.png"
+            pix.save(p.work / name)
+            images.append(name)
+        page_entries.append({"no": no, "images": images, "text": f"text/p{no:03d}.txt",
+                             "chars": len(re.sub(r"\s", "", text)), "figures": figs})
+
+    joined = "".join(alltext)
+    total = sum(1 for c in joined if not c.isspace())
+    cjk = sum(1 for c in joined if "\u4e00" <= c <= "\u9fff")
+    lang = args.lang or ("zh" if total == 0 or cjk / total > 0.03 else "en")
+    chunks = [{"n": i // args.chunk + 1, "pages": pages[i:i + args.chunk]}
+              for i in range(0, len(pages), args.chunk)]
+
+    pre = root / "preamble.tex"
+    if not pre.exists():
+        shutil.copyfile(HERE / "templates" / f"preamble-{lang}.tex", pre)
+
+    p._m = {"version": 1, "source": str(pdf), "source_name": pdf.name, "source_sha": src_hash,
+            "created": dt.datetime.now().isoformat(timespec="seconds"), "options": opts,
+            "lang": lang, "total_pages": doc.page_count, "pages": page_entries,
+            "chunks": chunks, "main_sha": None}
+    p.save()
+    scanned = sum(1 for e in page_entries if e["chars"] < 20)
+    if engine == "mineru":
+        info(f"  語言：{'中文' if lang == 'zh' else '英文'}｜引擎：MinerU（離線，{args.tier}）"
+             + (f"｜{scanned} 頁沒有文字層（掃描頁，全靠影像辨識，標點無法用文字層校正）" if scanned else ""))
+    else:
+        info(f"  語言：{'中文' if lang == 'zh' else '英文'}｜引擎：Claude｜分成 {len(chunks)} 批｜圖片候選 {n_figs} 張"
+             + (f"｜{scanned} 頁沒有文字層（掃描頁，全靠影像辨識）" if scanned else ""))
+    return p
+
+
+# ───────────────────────────── 提示詞 ─────────────────────────────
+
+def page_range(pages: list[int]) -> str:
+    return f"{pages[0]}" if len(pages) == 1 else f"{pages[0]}–{pages[-1]}"
+
+
+def build_convert_prompt(p: Project, n: int, write: bool = False) -> tuple[str, str]:
+    m, ch = p.m, p.chunk(n)
+    system = (HERE / "prompts" / "convert.md").read_text("utf-8")
+    if write:  # 寫檔模式不用回覆標記，拿掉「輸出格式」那一節以免互相矛盾
+        system = system.split("\n## 輸出格式", 1)[0].rstrip() + "\n"
+    L: list[str] = []
+    L.append(f"來源：《{m['source_name']}》，全份共 {m['total_pages']} 頁。")
+    L.append(f"這是第 {n}/{len(m['chunks'])} 批，要轉寫的是第 {page_range(ch['pages'])} 頁。")
+    if n == 1:
+        L.append("這一批包含文件的開頭；如果第一頁有文件標題，請照原則 13 處理。")
+    L.append("")
+    prev = p.page(ch["pages"][0] - 1)
+    if prev:
+        L.append("## 前文參考（只供了解上下文，不要轉寫）")
+        L.append(f"- 第 {prev['no']} 頁影像：{p.work / prev['images'][-1]}")
+        L.append("")
+    L.append("## 要轉寫的頁面")
+    for no in ch["pages"]:
+        pg = p.page(no)
+        L.append(f"### 第 {no} 頁")
+        if len(pg["images"]) == 1:
+            L.append(f"- 影像（請用 Read 讀取）：{p.work / pg['images'][0]}")
+        else:
+            L.append("- 影像（上半、下半各一張，中間有重疊，重疊處不要重複轉寫；請用 Read 讀取）：")
+            L += [f"  - {p.work / im}" for im in pg["images"]]
+        if pg["figures"]:
+            L.append("- 圖片候選（影像上紅框標出的區域）：")
+            for f in pg["figures"]:
+                hint = f"　※ {f['hint']}，多半不該當成圖片" if f["hint"] else ""
+                L.append(f"  - `{f['id']}` → `\\includegraphics[width={f['width']}\\linewidth]"
+                         f"{{figures/{f['id']}}}`{hint}")
+        else:
+            L.append("- 圖片候選：無")
+        text = (p.work / pg["text"]).read_text("utf-8").strip()
+        if text:
+            L.append("- 文字層：")
+            L.append("````text")
+            L.append(text)
+            L.append("````")
+        else:
+            L.append("- 文字層：（空的，這一頁是掃描影像）")
+        L.append("")
+    L.append("## preamble（可用的套件、環境與巨集）")
+    L.append("````latex")
+    L.append((p.root / "preamble.tex").read_text("utf-8").strip())
+    L.append("````")
+    L.append("")
+    if write:
+        L.append("## 輸出")
+        L.append(f"把轉寫結果用 Write 工具寫入：{p.chunk_file(n)}")
+        L.append("檔案內容只放 LaTeX 內文片段本身（需要的話最前面加 `%%% REQUIRE:` 行），"
+                 "不要 `%%% BEGIN LATEX` / `%%% END LATEX` 這兩行標記，也不要 markdown 圍欄。")
+    else:
+        L.append(f"請讀取上面列出的影像，然後依輸出格式回覆第 {page_range(ch['pages'])} 頁的 LaTeX 內文片段。")
+    return system, "\n".join(L)
+
+
+# ───────────────────────────── Claude 引擎 ─────────────────────────────
+
+class EngineError(Exception):
+    pass
+
+
+class EngineAuthError(EngineError):
+    pass
+
+
+_STRIP_ENV = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION",
+              "CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN",
+              "CLAUDE_EFFORT", "CLAUDE_PID")
+
+
+def run_claude(system: str, prompt: str, cwd: Path, model: str | None, tools: str,
+               timeout: int = 1500) -> tuple[str, float]:
+    """用 claude CLI 的無介面模式跑一次，回傳 (回覆文字, 花費美元)。"""
+    exe = os.environ.get("PDF2OVERLEAF_CLAUDE") or shutil.which("claude")
+    if not exe:
+        raise EngineAuthError("找不到 claude 指令。請先安裝 Claude Code：https://claude.com/claude-code")
+    cmd = [exe, "-p", "--output-format", "json", "--no-session-persistence", "--strict-mcp-config",
+           "--disable-slash-commands", "--system-prompt", system]
+    if model:
+        cmd += ["--model", model]
+    cmd += ["--tools", tools]
+    if tools:
+        cmd += ["--allowedTools", tools]
+    env = {k: v for k, v in os.environ.items() if k not in _STRIP_ENV}
+    try:
+        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           cwd=cwd, env=env, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise EngineError(f"claude 超過 {timeout} 秒沒有回應")
+    out = r.stdout.strip()
+    try:
+        d = json.loads(out)
+        if isinstance(d, list):  # 某些版本會輸出事件陣列，最後一筆是結果
+            d = next((x for x in reversed(d) if isinstance(x, dict) and x.get("type") == "result"), {})
+    except json.JSONDecodeError:
+        raise EngineError(f"claude 的輸出無法解析：{(out or r.stderr.strip())[:400]}")
+    result = d.get("result") or ""
+    if d.get("is_error") or r.returncode != 0:
+        if re.search(r"authenticat|log ?in|API key|OAuth", result, re.I):
+            raise EngineAuthError(
+                "claude 指令還沒登入（或登入已過期）。請在終端機執行一次：\n\n    claude auth login\n\n"
+                f"  原始訊息：{result.strip()[:200]}")
+        raise EngineError(result.strip()[:600] or r.stderr.strip()[:600] or f"claude 結束代碼 {r.returncode}")
+    return result, float(d.get("total_cost_usd") or 0)
+
+
+def extract_latex(reply: str) -> str:
+    if BEGIN in reply:
+        body = reply.split(BEGIN, 1)[1]
+        if END not in body:
+            raise EngineError("回覆在中途被截斷（沒有結束標記）。請用較小的 --chunk 重新 prepare，例如 --chunk 2。")
+        body = body.rsplit(END, 1)[0]
+    else:
+        m = re.search(r"```(?:latex|tex)?\s*\n(.*?)\n```", reply, re.S)
+        body = m.group(1) if m else reply
+    body = re.sub(r"^\s*\\(documentclass|begin\{document\}|end\{document\}).*$", "", body, flags=re.M)
+    body = body.strip("\n")
+    if not body.strip():
+        raise EngineError("回覆裡沒有 LaTeX 內容。")
+    return body + "\n"
+
+
+# ───────────────────────────── convert / assemble ─────────────────────────────
+
+def split_requires(text: str) -> tuple[str, list[str]]:
+    reqs = [r for r in REQUIRE_RE.findall(text)]
+    return REQUIRE_RE.sub("", text).strip("\n") + "\n", reqs
+
+
+def update_preamble_extras(p: Project) -> None:
+    reqs: list[str] = []
+    for ch in p.m["chunks"]:
+        f = p.chunk_file(ch["n"])
+        if f.is_file():
+            for r in split_requires(f.read_text("utf-8"))[1]:
+                if r.startswith(REQUIRE_OK) and r not in reqs:
+                    reqs.append(r)
+    pre = p.root / "preamble.tex"
+    text = pre.read_text("utf-8")
+    lines = text.splitlines()
+    try:
+        i = next(k for k, ln in enumerate(lines) if ln.startswith(EX_BEGIN))
+        j = next(k for k, ln in enumerate(lines) if ln.startswith(EX_END) and k > i)
+    except StopIteration:
+        if not reqs:
+            return
+        lines += ["", EX_BEGIN + " 自動加入的套件（這個區塊會被工具改寫，請不要手動修改）", EX_END]
+        i, j = len(lines) - 2, len(lines) - 1
+    new = lines[:i + 1] + reqs + lines[j:]
+    new_text = "\n".join(new) + "\n"
+    if new_text != text:
+        pre.write_text(new_text, "utf-8")
+
+
+def chunk_mark(ch: dict) -> str:
+    return f"% ===== pdf2overleaf: chunk {ch['n']} (p.{page_range(ch['pages'])}) ====="
+
+
+def assemble(p: Project) -> None:
+    m = p.m
+    parts = []
+    for ch in m["chunks"]:
+        f = p.chunk_file(ch["n"])
+        if f.is_file():
+            body = split_requires(f.read_text("utf-8"))[0].strip("\n")
+        else:
+            body = f"% {TODO_TAG}: 第 {page_range(ch['pages'])} 頁尚未轉換"
+        parts.append(f"{chunk_mark(ch)}\n{body}\n")
+    today = dt.date.today().isoformat()
+    main = (f"% 由 pdf2overleaf 從《{m['source_name']}》轉換（{today}）。\n"
+            f"% 編譯器：XeLaTeX。以「% ===== pdf2overleaf」開頭的註解是分批標記，自動修錯會用到，請保留。\n"
+            f"\\documentclass[12pt,a4paper]{{article}}\n\\input{{preamble}}\n\n\\begin{{document}}\n\n"
+            + "\n".join(parts) + f"\n{END_MARK}\n\\end{{document}}\n")
+    dest = p.root / "main.tex"
+    if dest.is_file():
+        old = dest.read_text("utf-8")
+        if old == main:
+            update_preamble_extras(p)
+            return
+        if m.get("main_sha") and sha(old) != m["main_sha"]:
+            bak = p.root / f"main.tex.bak-{dt.datetime.now():%Y%m%d-%H%M%S}"
+            bak.write_text(old, "utf-8")
+            info(f"  ! main.tex 有手動修改過，已另存備份：{bak.name}")
+    dest.write_text(main, "utf-8")
+    m["main_sha"] = sha(main)
+    p.save()
+    update_preamble_extras(p)
+
+
+def cmd_assemble(args) -> None:
+    p = Project(args.dir)
+    assemble(p)
+    info(f"✓ 已組合 {p.root / 'main.tex'}")
+
+
+def cmd_prompt(args) -> None:
+    p = Project(args.dir)
+    if p.m["options"].get("engine", "claude") != "claude":
+        die("prompt 只用於 --engine claude 的專案。")
+    system, user = build_convert_prompt(p, args.n, write=not args.reply)
+    print(system.strip() + "\n\n---\n\n# 這一次的工作\n\n" + user)
+
+
+def cmd_convert(args, p: Project | None = None) -> bool:
+    p = p or Project(args.dir)
+    m = p.m
+    if m["options"].get("engine", "claude") == "mineru":
+        if all(p.chunk_file(ch["n"]).is_file() for ch in m["chunks"]) and not args.force:
+            info("• 已經轉寫過（要重轉請加 --force）")
+            assemble(p)
+            return True
+        return engine_mod().convert(core(), p, args)
+    only = {int(x) for x in args.only.split(",")} if getattr(args, "only", None) else None
+    todo = [ch for ch in m["chunks"]
+            if (only is None or ch["n"] in only) and (args.force or only or not p.chunk_file(ch["n"]).is_file())]
+    done = len(m["chunks"]) - len(todo)
+    if not todo:
+        info("• 所有批次都已轉寫（要重轉請加 --force 或 --only N）")
+        assemble(p)
+        return True
+    info(f"• 轉寫 {len(todo)} 批" + (f"（另有 {done} 批已完成，略過）" if done else "")
+         + f"，同時進行 {args.jobs} 批" + (f"，模型 {args.model}" if args.model else ""))
+    p.chunk_file(1).parent.mkdir(parents=True, exist_ok=True)
+    stop = threading.Event()
+    failures: list[tuple[int, str]] = []
+    cost = 0.0
+
+    def work(ch: dict) -> tuple[int, float]:
+        if stop.is_set():
+            raise EngineError("已中止")
+        system, user = build_convert_prompt(p, ch["n"])
+        last: Exception | None = None
+        for attempt in range(2):
+            try:
+                reply, c = run_claude(system, user, p.root, args.model, "Read")
+                p.chunk_file(ch["n"]).write_text(extract_latex(reply), "utf-8")
+                return ch["n"], c
+            except EngineAuthError:
+                stop.set()
+                raise
+            except EngineError as e:
+                last = e
+        raise last  # type: ignore[misc]
+
+    with cf.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
+        futs = {ex.submit(work, ch): ch for ch in todo}
+        for fut in cf.as_completed(futs):
+            ch = futs[fut]
+            try:
+                n, c = fut.result()
+                cost += c
+                info(f"  ✓ 第 {n} 批（p.{page_range(ch['pages'])}）")
+            except EngineAuthError as e:
+                for f in futs:
+                    f.cancel()
+                die(str(e))
+            except Exception as e:  # noqa: BLE001
+                failures.append((ch["n"], str(e)))
+                info(f"  ✗ 第 {ch['n']} 批（p.{page_range(ch['pages'])}）：{e}")
+    assemble(p)
+    if cost:
+        info(f"  API 等值花費約 US${cost:.2f}")
+    if failures:
+        ns = ",".join(str(n) for n, _ in sorted(failures))
+        info(f"! 有 {len(failures)} 批失敗；修正後可重跑：pdf2overleaf convert {shell_quote(p.root)} --only {ns}")
+        return False
+    return True
+
+
+# ───────────────────────────── build ─────────────────────────────
+
+ERR_RE = re.compile(r"^(?:\./)?(?P<file>[^\s:]+\.tex):(?P<line>\d+): (?P<msg>.*)$")
+
+
+def shell_quote(path: Path | str) -> str:
+    import shlex
+    s = str(path)
+    try:
+        rel = os.path.relpath(s)
+        if not rel.startswith(".."):
+            s = rel
+    except ValueError:  # Windows：不同磁碟機之間沒有相對路徑
+        pass
+    if os.name == "nt":  # cmd 與 PowerShell 都認得雙引號
+        return f'"{s}"' if re.search(r"[\s&()^%]", s) else s
+    return shlex.quote(s)
+
+
+def compile_tex(p: Project) -> tuple[bool, list[dict], str]:
+    build = p.work / "build"
+    build.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, max_print_line="1000", error_line="254", half_error_line="238")
+    if shutil.which("latexmk"):
+        cmd = ["latexmk", "-xelatex", "-interaction=nonstopmode", "-file-line-error",
+               f"-outdir={WORK}/build", "main.tex"]
+        runs = [cmd]
+    elif shutil.which("xelatex"):
+        cmd = ["xelatex", "-interaction=nonstopmode", "-file-line-error",
+               f"-output-directory={WORK}/build", "main.tex"]
+        runs = [cmd, cmd]
+    else:
+        raise FileNotFoundError("xelatex")
+    rc = 0
+    for cmd in runs:
+        try:
+            rc = subprocess.run(cmd, cwd=p.root, env=env, capture_output=True, timeout=600).returncode
+        except subprocess.TimeoutExpired:
+            return False, [{"file": None, "line": None, "msg": "編譯超過 10 分鐘沒有結束", "context": ""}], ""
+        if rc != 0:
+            break
+    log_path = build / "main.log"
+    log = log_path.read_text("utf-8", errors="replace") if log_path.is_file() else ""
+    errs: list[dict] = []
+    lines = log.splitlines()
+    for i, ln in enumerate(lines):
+        mm = ERR_RE.match(ln)
+        if mm:
+            ctx = []
+            for nxt in lines[i + 1:i + 7]:
+                if ERR_RE.match(nxt):
+                    break
+                ctx.append(nxt)
+            errs.append({"file": mm["file"], "line": int(mm["line"]), "msg": mm["msg"].strip(),
+                         "context": "\n".join(ctx).strip()})
+        elif ln.startswith("! ") and "Fatal error" not in ln:
+            errs.append({"file": None, "line": None, "msg": ln[2:].strip(),
+                         "context": "\n".join(lines[i + 1:i + 5]).strip()})
+    ok = rc == 0 and (build / "main.pdf").is_file() and not errs
+    return ok, errs, log
+
+
+def split_main(text: str):
+    """把 main.tex 依分批標記切開 → (head, [(n, mark_line, body, body_start_line)], tail)。"""
+    marks = list(CHUNK_RE.finditer(text))
+    end = text.find(END_MARK)
+    if not marks or end < 0:
+        return None
+    segs = []
+    for i, mk in enumerate(marks):
+        stop = marks[i + 1].start() if i + 1 < len(marks) else end
+        body = text[mk.end():stop]
+        segs.append((int(mk.group(1)), mk.group(0), body, text.count("\n", 0, mk.end()) + 1))
+    return text[:marks[0].start()], segs, text[end:]
+
+
+def fix_round(p: Project, errs: list[dict], model: str | None) -> bool:
+    """把編譯錯誤依批次交給 Claude 修正；有任何一批被改動就回傳 True。"""
+    main_path = p.root / "main.tex"
+    text = main_path.read_text("utf-8")
+    parts = split_main(text)
+    if not parts:
+        info("  ! main.tex 裡找不到分批標記，無法自動修錯。")
+        return False
+    head, segs, tail = parts
+    by_chunk: dict[int, list[dict]] = {}
+    for e in errs:
+        if e["file"] != "main.tex" or e["line"] is None:
+            continue
+        for n, _, body, start in segs:
+            if start <= e["line"] < start + body.count("\n") + 1:
+                by_chunk.setdefault(n, []).append({**e, "rel": e["line"] - start + 1})
+                break
+    if not by_chunk:
+        return False
+    system = (HERE / "prompts" / "fix.md").read_text("utf-8")
+    preamble = (p.root / "preamble.tex").read_text("utf-8").strip()
+    new_bodies: dict[int, str] = {}
+    for n, es in sorted(by_chunk.items()):
+        body = next(b for k, _, b, _ in segs if k == n)
+        numbered = "\n".join(f"{i:4d}  {ln}" for i, ln in enumerate(body.rstrip("\n").split("\n"), 1))
+        err_txt = "\n".join(f"- 第 {e['rel']} 行：{e['msg']}" + (f"\n  ```\n  {e['context']}\n  ```" if e["context"] else "")
+                            for e in es[:6])
+        prompt = (f"## 編譯錯誤\n{err_txt}\n\n## 片段（行首數字是行號）\n````latex\n{numbered}\n````\n\n"
+                  f"## preamble\n````latex\n{preamble}\n````\n")
+        try:
+            reply, _ = run_claude(system, prompt, p.root, model, "")
+            new_bodies[n] = extract_latex(reply)
+            info(f"    修正第 {n} 批（{len(es)} 個錯誤）")
+        except EngineAuthError as e:
+            die(str(e))
+        except EngineError as e:
+            info(f"    ! 第 {n} 批修正失敗：{e}")
+    if not new_bodies:
+        return False
+    out = head
+    for n, mark, body, _ in segs:
+        if n in new_bodies:
+            p.chunk_file(n).parent.mkdir(parents=True, exist_ok=True)
+            p.chunk_file(n).write_text(new_bodies[n], "utf-8")
+            body = split_requires(new_bodies[n])[0].strip("\n") + "\n\n"
+        out += mark + body
+    out += tail
+    main_path.write_text(out, "utf-8")
+    p.m["main_sha"] = sha(out)
+    p.save()
+    update_preamble_extras(p)
+    return True
+
+
+def cmd_build(args, p: Project | None = None) -> bool:
+    p = p or Project(args.dir)
+    if not (p.root / "main.tex").is_file():
+        assemble(p)
+    if not (shutil.which("latexmk") or shutil.which("xelatex")):
+        info("• 本機沒有 XeLaTeX，略過編譯檢查（上傳後由 Overleaf 編譯）。")
+        return True
+    use_claude = p.m["options"].get("engine", "claude") == "claude"
+    rounds = args.rounds if use_claude and not args.no_fix else 0
+    info("• 本機編譯檢查（XeLaTeX）")
+    ok, errs, log = compile_tex(p)
+    for i in range(1, rounds + 1):
+        if ok:
+            break
+        info(f"  編譯有 {len(errs)} 個錯誤，自動修正第 {i}/{rounds} 輪…")
+        if not fix_round(p, errs, args.model):
+            break
+        ok, errs, log = compile_tex(p)
+    pdf = p.work / "build" / "main.pdf"
+    if pdf.is_file():
+        shutil.copyfile(pdf, p.root / "preview.pdf")
+    main = (p.root / "main.tex").read_text("utf-8")
+    todos = main.count(TODO_TAG)
+    missing = len(re.findall(r"^Missing character:", log, re.M))
+    if ok:
+        info(f"  ✓ 編譯成功 → {shell_quote(p.root / 'preview.pdf')}")
+    else:
+        info(f"  ✗ 編譯仍有 {len(errs)} 個錯誤" + ("（有產生部分 PDF 可參考）" if pdf.is_file() else "") + "：")
+        for e in errs[:8]:
+            where = f"{e['file']}:{e['line']}" if e["file"] else "（無行號）"
+            info(f"    {where}: {e['msg']}")
+        info(f"    完整紀錄：{shell_quote(p.work / 'build' / 'main.log')}")
+    if todos:
+        info(f"  ! 有 {todos} 處標了「{TODO_TAG}」（辨識不確定或未擷取的圖），請在 main.tex 裡搜尋並人工確認。")
+    if missing:
+        info(f"  ! 有 {missing} 個字元在目前字型中找不到（多半是罕用字或特殊符號），請檢查 preview.pdf。")
+    return ok
+
+
+# ───────────────────────────── pack ─────────────────────────────
+
+GFX_RE = re.compile(r"\\includegraphics\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}")
+GFX_EXT = ("", ".pdf", ".png", ".jpg", ".jpeg", ".eps")
+
+
+def collect_files(p: Project, all_figures: bool = False) -> list[Path]:
+    """要放進 Overleaf 專案的檔案（相對於專案根目錄）。"""
+    root = p.root
+    tex_sources = "".join(f.read_text("utf-8", errors="replace") for f in root.rglob("*.tex")
+                          if WORK not in f.relative_to(root).parts)
+    used: set[Path] = set()
+    missing: list[str] = []
+    for ref in GFX_RE.findall(tex_sources):
+        for ext in GFX_EXT:
+            cand = root / (ref.strip() + ext)
+            if cand.is_file():
+                used.add(cand.resolve())
+                break
+        else:
+            missing.append(ref)
+    if missing:
+        info(f"  ! 有 {len(set(missing))} 張圖在專案裡找不到：{', '.join(sorted(set(missing))[:5])}")
+    files: list[Path] = []
+    for f in sorted(root.rglob("*")):
+        rel = f.relative_to(root)
+        if not f.is_file() or rel.parts[0] == WORK or any(part.startswith(".") for part in rel.parts):
+            continue
+        if rel.suffix == ".zip" or rel.name == "preview.pdf" or ".bak-" in rel.name:
+            continue
+        if rel.parts[0] == "figures" and not all_figures and f.resolve() not in used:
+            continue
+        files.append(rel)
+    return files
+
+
+def write_latexmkrc(p: Project) -> None:
+    rc = p.root / "latexmkrc"
+    if not rc.exists():
+        rc.write_text("# 指定用 XeLaTeX 編譯（Overleaf 與本機的 latexmk 都會讀這個檔）\n$pdf_mode = 5;\n", "utf-8")
+
+
+def cmd_pack(args, p: Project | None = None) -> Path:
+    p = p or Project(args.dir)
+    if not (p.root / "main.tex").is_file():
+        die("還沒有 main.tex，請先執行 convert。")
+    write_latexmkrc(p)
+    files = collect_files(p, getattr(args, "all_figures", False))
+    dest = p.root / f"{p.root.name}.zip"
+    with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as z:
+        for rel in files:
+            z.write(p.root / rel, rel.as_posix())
+    n_fig = sum(1 for f in files if f.parts[0] == "figures")
+    info(f"• 打包完成：{shell_quote(dest)}（{len(files)} 個檔案，其中圖片 {n_fig} 張，{dest.stat().st_size / 1024:.0f} KB）")
+    return dest
+
+
+# ───────────────────────────── upload ─────────────────────────────
+
+UPLOAD_HTML = """<!doctype html>
+<html lang="zh-Hant"><head><meta charset="utf-8"><title>上傳到 Overleaf — {name}</title>
+<style>
+ body{{font:16px/1.7 -apple-system,"PingFang TC","Noto Sans CJK TC",sans-serif;max-width:34em;margin:12vh auto;padding:0 1.5em;color:#1b222c}}
+ button{{font:inherit;padding:.6em 1.4em;border:0;border-radius:6px;background:#098842;color:#fff;cursor:pointer}}
+ code{{background:#f0f2f4;padding:.1em .35em;border-radius:4px}} .dim{{color:#5d6879;font-size:.9em}}
+</style></head><body>
+<h2>把「{name}」送到 Overleaf</h2>
+<p id="status">{status}</p>
+<form id="f" method="post" action="{action}" accept-charset="utf-8">
+ <input type="hidden" name="snip_uri" value="data:application/zip;base64,{b64}">
+ <input type="hidden" name="engine" value="xelatex">
+ <input type="hidden" name="main_document" value="main.tex">
+ <button type="submit">在 Overleaf 建立專案</button>
+</form>
+<p class="dim">這會在你目前登入的 Overleaf 帳號裡建立一個新專案（{size} KB，編譯器 XeLaTeX）。
+還沒登入的話 Overleaf 會先請你登入。<br>
+如果沒有成功，可以改用手動方式：Overleaf → New Project → Upload Project，選擇 <code>{zip}</code>。</p>
+{script}
+</body></html>
+"""
+
+
+def open_path(target: str | Path) -> None:
+    """用預設瀏覽器開啟網址或本機檔案。"""
+    if isinstance(target, Path):
+        target = target.resolve().as_uri()
+    if sys.platform == "darwin":
+        subprocess.run(["open", target], check=False)
+    else:
+        import webbrowser
+        webbrowser.open(target)
+
+
+def reveal_path(path: Path) -> None:
+    """在檔案管理員裡顯示檔案（做不到就算了）。"""
+    try:
+        if sys.platform == "darwin":
+            subprocess.run(["open", "-R", str(path)], check=False)
+        elif os.name == "nt":
+            subprocess.run(["explorer", f"/select,{path}"], check=False)
+        elif shutil.which("xdg-open"):
+            subprocess.run(["xdg-open", str(path.parent)], check=False,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+def upload_web(p: Project, zip_path: Path, auto_open: bool) -> None:
+    data = zip_path.read_bytes()
+    size_kb = len(data) / 1024
+    if size_kb > 8 * 1024:
+        info(f"  ! 壓縮檔有 {size_kb / 1024:.1f} MB，用表單送出可能會被 Overleaf 拒絕；失敗的話請改用 --manual。")
+    auto = '<script>setTimeout(function(){document.getElementById("f").submit()},600)</script>' if auto_open else ""
+    page = UPLOAD_HTML.format(
+        name=html.escape(p.root.name), action=OVERLEAF_DOCS, b64=base64.b64encode(data).decode("ascii"),
+        size=f"{size_kb:.0f}", zip=html.escape(zip_path.name), script=auto,
+        status="正在送出，稍候會自動跳到 Overleaf…" if auto_open else "按下按鈕後會跳到 Overleaf。")
+    dest = p.work / "upload.html"
+    dest.write_text(page, "utf-8")
+    if auto_open:
+        open_path(dest)
+        info("• 已在瀏覽器開啟上傳頁，會自動在你登入的 Overleaf 帳號建立新專案。")
+        info("  （專案名稱 Overleaf 會自己取，建立後可以在專案列表改名。）")
+    else:
+        info(f"• 上傳頁已產生：{shell_quote(dest)}（用瀏覽器開啟後按按鈕即可）")
+
+
+def upload_manual(zip_path: Path) -> None:
+    reveal_path(zip_path)
+    open_path("https://www.overleaf.com/project")
+    info(f"• 已開啟 Overleaf 專案頁。請按 New Project → Upload Project，選擇 {zip_path.name}。")
+
+
+def upload_git(p: Project, target: str, files: list[Path]) -> None:
+    m = re.search(r"overleaf\.com/(?:project/)?([0-9a-f]{24})", target)
+    if m:
+        url = f"https://git.overleaf.com/{m.group(1)}"
+    elif re.fullmatch(r"[0-9a-f]{24}", target):
+        url = f"https://git.overleaf.com/{target}"
+    else:
+        url = target  # 完整的 git 網址或本機路徑
+    clone = p.work / "git"
+    shutil.rmtree(clone, ignore_errors=True)
+
+    def git(*a: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", *a], cwd=cwd, text=True, encoding="utf-8", errors="replace", capture_output=True)
+
+    info(f"• 透過 Git 同步到 {url}")
+    r = git("clone", "--quiet", url, str(clone))
+    if r.returncode != 0:
+        die("git clone 失敗：\n" + r.stderr.strip() +
+            "\n  Overleaf 的 Git 功能需要付費方案；帳號請輸入 git，密碼請輸入在 Overleaf "
+            "Account Settings → Git Integration 產生的 token。")
+    for rel in files:
+        (clone / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(p.root / rel, clone / rel)
+    git("add", "-A", cwd=clone)
+    if not git("status", "--porcelain", cwd=clone).stdout.strip():
+        info("  Overleaf 上的內容已經是最新的，沒有需要推送的變更。")
+        return
+    r = git("-c", "user.name=pdf2overleaf", "-c", "user.email=pdf2overleaf@localhost",
+            "commit", "--quiet", "-m", f"pdf2overleaf: 更新 {dt.datetime.now():%Y-%m-%d %H:%M}", cwd=clone)
+    if r.returncode != 0:
+        die("git commit 失敗：\n" + (r.stderr or r.stdout).strip())
+    r = git("push", "--quiet", cwd=clone)
+    if r.returncode != 0:
+        die("git push 失敗：\n" + r.stderr.strip())
+    info(f"  ✓ 已推送 {len(files)} 個檔案（同名檔案會被覆蓋，舊版本可在 Overleaf 的 History 找回）。")
+
+
+def cmd_upload(args, p: Project | None = None) -> None:
+    p = p or Project(args.dir)
+    zip_path = cmd_pack(args, p)
+    if getattr(args, "git", None):
+        upload_git(p, args.git, collect_files(p, getattr(args, "all_figures", False)))
+    elif getattr(args, "manual", False):
+        upload_manual(zip_path)
+    else:
+        upload_web(p, zip_path, auto_open=not getattr(args, "no_open", False))
+
+
+# ───────────────────────────── run / status ─────────────────────────────
+
+def cmd_status(args) -> None:
+    p = Project(args.dir)
+    m = p.m
+    info(f"專案：{p.root}")
+    eng = m["options"].get("engine", "claude")
+    info(f"來源：{m['source']}（{m['total_pages']} 頁，{'中文' if m['lang'] == 'zh' else '英文'}）")
+    info(f"引擎：{'MinerU（離線）' if eng == 'mineru' else 'Claude'}")
+    done = sum(1 for ch in m["chunks"] if p.chunk_file(ch["n"]).is_file())
+    if eng == "mineru":
+        info(f"  轉寫：{done}/{len(m['chunks'])} 頁")
+    for ch in m["chunks"] if eng == "claude" else []:
+        f = p.chunk_file(ch["n"])
+        figs = sum(len(p.page(no)["figures"]) for no in ch["pages"])
+        state = "✓ 已轉寫" if f.is_file() else "… 待轉寫"
+        info(f"  第 {ch['n']:>2} 批  p.{page_range(ch['pages']):<7} 圖片候選 {figs} 張  {state}")
+    for name in ("main.tex", "preview.pdf", f"{p.root.name}.zip"):
+        info(f"  {name}: {'有' if (p.root / name).is_file() else '尚未產生'}")
+
+
+def cmd_run(args) -> None:
+    p = cmd_prepare(args)
+    args.dir = str(p.root)
+    converted = cmd_convert(args, p)
+    built = True if args.no_build else cmd_build(args, p)
+    info("")
+    if not converted:
+        die("有批次沒有轉寫成功，已略過打包。處理後重跑同一個指令即可（已完成的批次不會重做）。")
+    if args.upload and built:
+        cmd_upload(args, p)
+    else:
+        cmd_pack(args, p)
+        if args.upload:
+            info("! 編譯還有錯誤，先不上傳。修好 main.tex 後執行："
+                 f"pdf2overleaf build {shell_quote(p.root)}，再 pdf2overleaf upload {shell_quote(p.root)}")
+    info("")
+    info(f"{'✓ 完成' if built else '! 完成，但編譯有錯誤'}：{shell_quote(p.root)}")
+    info("  main.tex、preamble.tex、figures/   ← LaTeX 專案")
+    if (p.root / "preview.pdf").is_file():
+        info("  preview.pdf                        ← 本機編譯結果，請和原 PDF 對照檢查")
+    if not args.upload:
+        info(f"下一步：pdf2overleaf upload {shell_quote(p.root)}")
+
+
+def main() -> None:
+    argv = sys.argv[1:]
+    if argv and argv[0].lower().endswith(".pdf"):  # pdf2overleaf 檔案.pdf ＝ run
+        argv = ["run", *argv]
+
+    ap = argparse.ArgumentParser(
+        prog="pdf2overleaf", formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="把數學教材 PDF 轉成 LaTeX 專案，編譯檢查後打包並送上 Overleaf。",
+        epilog="第一次使用：\n  pdf2overleaf setup               安裝 MinerU 並下載模型\n最常用：\n  pdf2overleaf 講義.pdf            轉換＋編譯檢查＋打包\n"
+               "  pdf2overleaf upload 講義-overleaf   送上 Overleaf")
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="指令")
+
+    def prep_opts(s):
+        s.add_argument("pdf", help="要轉換的 PDF")
+        s.add_argument("-o", "--out", help="輸出資料夾（預設：./<檔名>-overleaf）")
+        s.add_argument("--pages", help="只轉部分頁面，例如 1-5,8,10-")
+        s.add_argument("--engine", choices=["mineru", "claude"], default="mineru",
+                       help="轉寫引擎：mineru＝本機離線開源模型（預設）；claude＝交給 Claude 轉寫")
+        s.add_argument("--tier", choices=["basic", "standard"], default="basic",
+                       help="MinerU 的等級：basic（預設，輕量）；standard 另需約 2 GB 模型與較多記憶體")
+        s.add_argument("--tables", choices=["image", "latex"], default="image",
+                       help="表格的處理：image＝用原稿裁圖並附上 LaTeX 草稿（預設）；latex＝直接用辨識出的 LaTeX")
+        s.add_argument("--chunk", type=int, default=3, help="（claude 引擎）每批幾頁")
+        s.add_argument("--detail", choices=["normal", "high"], default="normal",
+                       help="（claude 引擎）high：每頁切成上下兩張較高解析度的影像")
+        s.add_argument("--lang", choices=["zh", "en"], help="教材語言（預設自動判斷）")
+        s.add_argument("--force", action="store_true", help="重新準備／重新轉寫，覆蓋舊資料")
+
+    def engine_opts(s):
+        s.add_argument("--model", help="（claude 引擎）要用的模型")
+        s.add_argument("--jobs", type=int, default=2, help="（claude 引擎）同時轉寫幾批")
+
+    def build_opts(s):
+        s.add_argument("--no-fix", action="store_true", help="（claude 引擎）只編譯，不自動修錯")
+        s.add_argument("--rounds", type=int, default=3, help="（claude 引擎）自動修錯最多幾輪")
+
+    def upload_opts(s):
+        s.add_argument("--git", metavar="專案網址或ID", help="用 Git 推送到既有的 Overleaf 專案（需付費方案）")
+        s.add_argument("--manual", action="store_true", help="只開啟 Overleaf 與 zip 所在位置，手動上傳")
+        s.add_argument("--no-open", action="store_true", help="只產生上傳頁，不自動開瀏覽器送出")
+        s.add_argument("--all-figures", action="store_true", help="把 figures/ 裡沒被引用的圖也打包")
+
+    s = sub.add_parser("run", help="一次做完：prepare → convert → build → pack（加 --upload 連上傳一起）")
+    prep_opts(s); engine_opts(s); build_opts(s); upload_opts(s)
+    s.add_argument("--no-build", action="store_true", help="略過本機編譯檢查")
+    s.add_argument("--upload", action="store_true", help="完成後直接送上 Overleaf")
+    s.set_defaults(func=cmd_run, only=None)
+
+    s = sub.add_parser("prepare", help="讀取 PDF、建立專案資料夾")
+    prep_opts(s)
+    s.set_defaults(func=cmd_prepare)
+
+    s = sub.add_parser("setup", help="安裝 MinerU 並下載模型（只需要一次，之後完全離線）")
+    s.add_argument("--tier", choices=["basic", "standard"], default="basic")
+    s.set_defaults(func=lambda a: engine_mod().setup(core(), a.tier))
+
+    s = sub.add_parser("convert", help="把 PDF 內容轉寫成 LaTeX")
+    s.add_argument("dir", help="專案資料夾")
+    engine_opts(s)
+    s.add_argument("--only", help="只轉指定批次，例如 2,5")
+    s.add_argument("--force", action="store_true", help="已轉寫的批次也重轉")
+    s.set_defaults(func=lambda a: sys.exit(0 if cmd_convert(a) else 1))
+
+    s = sub.add_parser("build", help="本機編譯檢查")
+    s.add_argument("dir", help="專案資料夾")
+    s.add_argument("--model", help="（claude 引擎）修錯用的模型")
+    build_opts(s)
+    s.set_defaults(func=lambda a: sys.exit(0 if cmd_build(a) else 1))
+
+    s = sub.add_parser("pack", help="打包成 zip")
+    s.add_argument("dir", help="專案資料夾")
+    s.add_argument("--all-figures", action="store_true", help="把 figures/ 裡沒被引用的圖也打包")
+    s.set_defaults(func=cmd_pack)
+
+    s = sub.add_parser("upload", help="打包並送上 Overleaf")
+    s.add_argument("dir", help="專案資料夾")
+    upload_opts(s)
+    s.set_defaults(func=cmd_upload)
+
+    s = sub.add_parser("status", help="顯示專案進度")
+    s.add_argument("dir", help="專案資料夾")
+    s.set_defaults(func=cmd_status)
+
+    s = sub.add_parser("prompt", help="（claude 引擎）印出某一批的轉寫指示")
+    s.add_argument("dir", help="專案資料夾")
+    s.add_argument("n", type=int, help="第幾批")
+    s.add_argument("--reply", action="store_true", help="要求用回覆（而不是寫檔）交出結果")
+    s.set_defaults(func=cmd_prompt)
+
+    s = sub.add_parser("assemble", help="把各批轉寫結果組成 main.tex")
+    s.add_argument("dir", help="專案資料夾")
+    s.set_defaults(func=cmd_assemble)
+
+    args = ap.parse_args(argv)
+    if getattr(args, "chunk", 1) < 1:
+        die("--chunk 至少要 1。")
+    try:
+        args.func(args)
+    except KeyboardInterrupt:
+        die("已中斷。", 130)
+
+
+if __name__ == "__main__":
+    main()

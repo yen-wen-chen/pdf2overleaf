@@ -1,0 +1,58 @@
+% preamble.tex — 由 pdf2overleaf 產生，可以自由修改。
+% 編譯器請用 XeLaTeX（Overleaf：Menu → Compiler → XeLaTeX；專案內的 latexmkrc 也會指定）。
+
+\usepackage[a4paper,margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm,bm}
+\usepackage{fontspec}
+\usepackage{xeCJK}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{enumitem}
+\usepackage{booktabs,array,multirow}
+\usepackage{xcolor}
+
+% ---------- 中文字型 ----------
+% 依序嘗試：Noto CJK（Overleaf 內建）→ macOS 內建字型 → Windows 內建的微軟正黑體 → TeX Live 內建的 Fandol（保底）。
+% 想換字型，直接把這一段改成 \setCJKmainfont{你的字型} 即可。
+\IfFontExistsTF{Noto Serif CJK TC}{\setCJKmainfont{Noto Serif CJK TC}}{%
+\IfFontExistsTF{Songti TC}{\setCJKmainfont{Songti TC}}{%
+\IfFontExistsTF{Noto Sans CJK TC}{\setCJKmainfont{Noto Sans CJK TC}}{%
+\IfFontExistsTF{PingFang TC}{\setCJKmainfont{PingFang TC}}{%
+\IfFontExistsTF{Microsoft JhengHei}{\setCJKmainfont{Microsoft JhengHei}}{%
+  \setCJKmainfont[BoldFont=FandolSong-Bold.otf]{FandolSong-Regular.otf}}}}}}
+\IfFontExistsTF{Noto Sans CJK TC}{\setCJKsansfont{Noto Sans CJK TC}\setCJKmonofont{Noto Sans CJK TC}}{%
+\IfFontExistsTF{PingFang TC}{\setCJKsansfont{PingFang TC}\setCJKmonofont{PingFang TC}}{%
+\IfFontExistsTF{Microsoft JhengHei}{\setCJKsansfont{Microsoft JhengHei}\setCJKmonofont{Microsoft JhengHei}}{%
+  \setCJKsansfont[BoldFont=FandolHei-Bold.otf]{FandolHei-Regular.otf}%
+  \setCJKmonofont{FandolFang-Regular.otf}}}}
+
+% ---------- 版面 ----------
+\linespread{1.3}
+\setlength{\parindent}{0pt}   % 段落不縮排、段落之間留白（講義常見的排法）
+\setlength{\parskip}{0.6em}
+\setlist{itemsep=0.3em,topsep=0.5em}
+
+% ---------- 定理類環境（自動編號） ----------
+% 想讓編號跟著章節走（例如 定理 2.1），在大括號後面加上 [section]，
+% 例如 \newtheorem{theorem}{定理}[section]。
+\theoremstyle{definition}
+\newtheorem{theorem}{定理}
+\newtheorem{lemma}{引理}
+\newtheorem{proposition}{命題}
+\newtheorem{corollary}{推論}
+\newtheorem{definition}{定義}
+\newtheorem{example}{例題}
+\newtheorem{exercise}{練習}
+\newtheorem*{remark}{註}
+\renewcommand{\proofname}{證明}
+\newenvironment{solution}{\par\smallskip\noindent\textbf{解}\quad\ignorespaces}{\par\smallskip}
+
+% 手動標頭的區塊：\begin{named}{例題 2-3}[選擇性標題] ... \end{named}
+\NewDocumentEnvironment{named}{m o}
+  {\par\medskip\noindent\textbf{#1\IfValueT{#2}{（#2）}}\quad\ignorespaces}
+  {\par\medskip}
+
+% >>> pdf2overleaf: 自動加入的套件（這個區塊會被工具改寫，請不要手動修改）
+% <<< pdf2overleaf
+
+\usepackage[hidelinks]{hyperref}

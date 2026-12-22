@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      full:
+        description: 實際安裝 MinerU 並轉換範例講義（要下載數 GB，較慢）
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  # 不需要 MinerU 與 TeX：用存好的辨識結果走完 prepare → convert → pack → upload
+  smoke:
+    name: smoke (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: 啟動方式（uv run --script）
+        run: uv run --script pdf2overleaf --help
+      - name: 煙霧測試
+        run: uv run --script tests/smoke.py
+
+  # 手動觸發：照 README 的方式安裝，真的用 MinerU 轉換 example/sample.pdf
+  full:
+    name: full (${{ matrix.os }})
+    if: github.event_name == 'workflow_dispatch' && inputs.full
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: 安裝（Windows）
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: call install.cmd
+      - name: 安裝（Linux）
+        if: runner.os != 'Windows'
+        run: ./install.sh
+      - name: 轉換（Windows）
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: call "%USERPROFILE%\.local\bin\pdf2overleaf.cmd" example\sample.pdf -o out
+      - name: 轉換（Linux）
+        if: runner.os != 'Windows'
+        run: ~/.local/bin/pdf2overleaf example/sample.pdf -o out
+      - name: 檢查轉換結果
+        run: uv run --script tests/smoke.py --check out
+      - name: 保存結果
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: full-${{ matrix.os }}
+          include-hidden-files: true
+          path: |
+            out/main.tex
+            out/*.zip
+            out/.pdf2overleaf/mineru/mineru.log
+          if-no-files-found: ignore
