@@ -138,8 +138,9 @@ pdf2overleaf pack     DIR           # 只打包
 這是個人使用的小工具，測試範圍有限，請先知道：
 
 - 完整流程（MinerU 辨識 → LaTeX → XeLaTeX 編譯 → 打包）主要在 macOS（Apple M2、8 GB 記憶體）上測試。
-- 每次推送都會在 GitHub Actions 的 Ubuntu、macOS、Windows 上跑 [tests/smoke.py](tests/smoke.py)：用存好的 MinerU 辨識結果走完 prepare → convert → pack → upload，不含 MinerU 本身與 TeX 編譯。
-- Windows 與 Linux 上的本機 XeLaTeX 編譯沒有測過。NVIDIA 顯示卡需要另外安裝 MinerU 的 GPU 版套件，預設只跑 CPU。
+- Windows 與 Linux：在 GitHub Actions 的 `windows-latest`、`ubuntu-latest` 上照本頁的方式安裝，並實際用 MinerU 轉換範例講義成功（CI 的 `full` 工作，手動觸發）。沒有在真人使用的 Windows 桌面環境測過，本機 XeLaTeX 編譯與開啟瀏覽器上傳在這兩個系統上也沒有測過。
+- 每次推送都會在 Ubuntu、macOS、Windows 上跑 [tests/smoke.py](tests/smoke.py)：用存好的 MinerU 辨識結果走完 prepare → convert → pack → upload，不含 MinerU 本身與 TeX 編譯。
+- NVIDIA 顯示卡需要另外安裝 MinerU 的 GPU 版套件，預設只跑 CPU。
 - 只用上面那份自製的測試講義完整驗證過；其他排版的講義，圖表框選與標點校正的效果可能有落差。
 - 「Open in Overleaf」上傳只確認了送出的表單與 zip 內容正確，Git 上傳只用本機儲存庫模擬過。
 - `--tier standard` 與 `--engine claude` 的實際轉寫沒有測過。
