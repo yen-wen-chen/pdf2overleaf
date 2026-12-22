@@ -50,11 +50,14 @@ PUNCT_FIX = str.maketrans("︐︑︒︓︔︕︖", "，、。：；！？")
 
 # ───────────────────────────── 基本工具 ─────────────────────────────
 
-# 輸出被導向檔案或管線時，Windows 會改用系統字碼頁（例如 cp950），遇到 ✓ 這類符號會出錯；
-# 改成遇到編不出來的字就用 ? 代替，不要讓整個程式中斷。
+# 輸出被導向檔案或管線時，Windows 會改用系統字碼頁（例如 cp1252、cp950），中文和 ✓ 這類符號
+# 不是出錯就是變成問號；這種情況一律改用 UTF-8。直接顯示在終端機時 Python 本來就能正確輸出。
 for _stream in (sys.stdout, sys.stderr):
     try:
-        _stream.reconfigure(errors="replace")
+        if os.name == "nt" and not _stream.isatty():
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        else:
+            _stream.reconfigure(errors="replace")
     except (AttributeError, ValueError):
         pass
 
