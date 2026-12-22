@@ -1,13 +1,13 @@
 # pdf2overleaf
 
-## 需要什麼
+## Requirement
 
 - macOS、Linux 或 Windows 10/11
 - [uv](https://docs.astral.sh/uv/)，用來跑主程式和安裝 MinerU
 - 大約 2.5 GB 的磁碟空間，給 MinerU 和它的模型（Linux 的 PyTorch 比較肥，會再多幾 GB）
 - 有 TeX Live、MacTeX 或 MiKTeX 更好。沒裝也能轉換和上傳，只是少了本機試編這一關，錯誤要等上了 Overleaf 才看得到
 
-## 安裝
+## Installation
 
 ```bash
 git clone https://github.com/yen-wen-chen/pdf2overleaf.git
@@ -34,7 +34,7 @@ cd pdf2overleaf && install.cmd
 - 不想裝指令：在資料夾裡直接跑 `uv run --script pdf2overleaf 講義.pdf` 也可以。
 - 想移除：`uv tool uninstall mineru`，再把家目錄的 `.mineru` 和 `pdf2overleaf` 指令刪掉。
 
-## 用法
+## Usage
 
 ```bash
 pdf2overleaf 講義.pdf
@@ -59,13 +59,13 @@ pdf2overleaf upload 講義-overleaf
 
 懶得分兩步的話，`pdf2overleaf 講義.pdf --upload` 會一路做到底。
 
-### 會跑多久
+### RunTime
 
 看記憶體。我的 M2（8 GB）在記憶體夠的時候一頁大概 20 到 30 秒；但如果開著一堆分頁、系統已經在用置換空間，一頁拖到好幾分鐘也遇過。轉之前把瀏覽器關掉差很多。
 
 辨識結果會存在專案的 `.pdf2overleaf/mineru/` 裡，之後想調整輸出重跑（`convert --force`）不用再等一次辨識。
 
-## 上傳到 Overleaf
+## Uploading to Overleaf
 
 有三種方式，差別在要不要付費方案、是開新專案還是更新舊專案：
 
@@ -77,7 +77,7 @@ pdf2overleaf upload 講義-overleaf
 
 你的 Overleaf 密碼和 token 都不會經過這個工具。
 
-## 其他選項
+## Options
 
 ```bash
 pdf2overleaf 講義.pdf --pages 1-5,8      # 只轉其中幾頁
