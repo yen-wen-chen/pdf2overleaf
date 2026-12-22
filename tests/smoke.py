@@ -95,7 +95,7 @@ def test_pipeline(tmp: Path) -> None:
 
     out = run("status", proj, cwd=tmp)
     assert out.strip(), "status 沒有輸出"
-    print("ok  pipeline: prepare → convert → pack → upload")
+    print("ok  pipeline: prepare, convert, pack, upload")
 
 
 def test_process_tree() -> None:
@@ -136,6 +136,8 @@ def test_math_helpers() -> None:
 
 
 if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):  # Windows 的管線輸出預設不是 UTF-8
+        _s.reconfigure(encoding="utf-8", errors="replace")
     if len(sys.argv) == 3 and sys.argv[1] == "--check":  # 檢查一個已經轉好的專案資料夾
         check_main(Path(sys.argv[2]))
         print("ok  main.tex")

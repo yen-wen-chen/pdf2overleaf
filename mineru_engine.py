@@ -448,9 +448,24 @@ def table_to_tex(html_src: str) -> str:
 # ───────────────────────────── MinerU 執行 ─────────────────────────────
 
 def find_mineru() -> str | None:
-    return (os.environ.get("PDF2OVERLEAF_MINERU") or shutil.which("mineru-kit")
-            or next((str(c) for c in [Path.home() / ".local/bin/mineru-kit",
-                                      Path.home() / ".local/bin/mineru-kit.exe"] if c.exists()), None))
+    exe = os.environ.get("PDF2OVERLEAF_MINERU") or shutil.which("mineru-kit")
+    if exe:
+        return exe
+    # 不在 PATH 裡：到 uv 放工具的資料夾找（剛裝完、還沒重開終端機時常見）
+    dirs = [Path.home() / ".local" / "bin"]
+    if shutil.which("uv"):
+        try:
+            r = subprocess.run(["uv", "tool", "dir", "--bin"], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=30)
+            if r.returncode == 0 and r.stdout.strip():
+                dirs.insert(0, Path(r.stdout.strip()))
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    for d in dirs:
+        for name in ("mineru-kit", "mineru-kit.exe"):
+            if (d / name).is_file():
+                return str(d / name)
+    return None
 
 
 def _tree(pid: int) -> list:
